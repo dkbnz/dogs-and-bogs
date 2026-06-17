@@ -1,0 +1,49 @@
+# Dogs and Bogs - Minecraft (Paper) on OCI A1.Flex (4 OCPU/24GB, ap-sydney-1).
+# Direct public hosting: NSG + host iptables allow 25565/tcp (Java) and
+# 19132/udp (Geyser/Bedrock). rcon stays on loopback for the Discord bot.
+services:
+  minecraft:
+    image: itzg/minecraft-server:java25
+    container_name: minecraft
+    restart: unless-stopped
+    ports:
+      - "25565:25565"
+      - "19132:19132/udp"
+      - "127.0.0.1:25575:25575"
+    env_file:
+      - minecraft.env          # RCON_PASSWORD (pinned; bot relies on it)
+    environment:
+      EULA: "TRUE"
+      TYPE: "PAPER"
+      VERSION: "26.2"
+      PAPER_CHANNEL: "experimental"
+      DIFFICULTY: "peaceful"
+      CREATE_CONSOLE_IN_PIPE: "true"
+      MEMORY: "12G"
+      USE_AIKAR_FLAGS: "true"
+      UID: "1000"
+      GID: "1000"
+      TZ: "Pacific/Auckland"
+      MOTD: "Dogs and Bogs"
+      VIEW_DISTANCE: "10"
+    volumes:
+      - /opt/minecraft/data:/data
+    stdin_open: true
+    tty: true
+
+  mc-discord-bot:
+    image: python:3.12-slim
+    container_name: mc-discord-bot
+    restart: unless-stopped
+    network_mode: host          # reach rcon on 127.0.0.1:25575
+    env_file:
+      - minecraft-bot.env       # DISCORD_TOKEN, RCON_PASSWORD, ALLOWED_CHANNEL_ID
+    environment:
+      RCON_HOST: "127.0.0.1"
+      RCON_PORT: "25575"
+    volumes:
+      - /opt/minecraft/minecraft-bot.py:/app/bot.py:ro
+      - /opt/minecraft/data/logs:/logs:ro
+    command: sh -c "pip install --no-cache-dir discord.py mcrcon && python -u /app/bot.py"
+    depends_on:
+      - minecraft
