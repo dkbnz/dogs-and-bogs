@@ -53,8 +53,12 @@ Two containers (`docker compose` in `/opt/minecraft`):
   `TZ=Pacific/Auckland`. Ports: `25565/tcp` (Java), `19132/udp` (Bedrock/Geyser),
   `127.0.0.1:25575/tcp` (rcon, loopback only).
 - **mc-discord-bot** — `python:3.12-slim`, `network_mode: host`, installs
-  `discord.py` + `mcrcon` at start and runs `minecraft-bot.py`. Bridges a Discord
-  channel to the server over rcon on `127.0.0.1:25575`.
+  `discord.py` + `mcrcon` + `tzdata` at start and runs `minecraft-bot.py`. Bridges
+  a Discord channel to the server over rcon on `127.0.0.1:25575`, and posts daily
+  rolling leaderboards (see below). Mounts (read-only unless noted): the log,
+  `world/players/stats/` (per-player stats; Paper nests these under `players/`),
+  `usercache.json` (uuid→name), and a writable `data/leaderboard/` for snapshot
+  history.
 
 itzg resolves `VERSION` on every container start and downloads the matching Paper
 build, so changing the version = edit `compose.yml` then recreate.
@@ -126,6 +130,73 @@ full `data/` ~1.9 GB. (No scheduled backup cron yet — host crontab only has
 ```shell
 sudo docker restart mc-discord-bot
 ```
+
+### Leaderboards
+The bot posts a rolling leaderboard once a day at 12:00 NZ to a dedicated channel
+(`LEADERBOARD_CHANNEL_ID`; unset = feature off). Metrics: playtime, blocks mined,
+diamonds mined, deaths, distance — top 3 per metric across 24h / 7d / 30d.
+
+Vanilla `world/stats/*.json` are lifetime cumulative counters, so the bot builds
+windows by snapshotting everyone's totals at post time into
+`data/leaderboard/snapshots.json` and diffing against the snapshot from N days
+ago. It keeps ~31 days. Until that much history exists, longer windows show
+"since first snapshot" (marked `*`). Deaths/mob-kills stay low while
+`DIFFICULTY` is `peaceful` (no hostile mobs; mob kills are not shown for that
+reason). `!leaderboard` in the command channel posts on demand (good for testing).
+
+### Server-stats dashboard
+The bot keeps one live message in `SERVER_STATS_CHANNEL_ID` (unset = off), edited
+in place every `STATS_REFRESH_MIN` minutes (default 5) so it doesn't spam.
+`/serverstats` forces a refresh. The message id is stored in
+`data/leaderboard/serverstats-msg.json`; if that message is deleted the bot posts
+a fresh one. Content:
+- **Host** — uptime, load avg, CPU %, RAM, disk. Read from `/proc`
+  (loadavg/stat/meminfo/uptime are host-global even inside the container) and
+  `statvfs` on a bind-mounted path. No host agent needed.
+- **Server** — online/offline, players online + names, TPS (1m/5m/15m), world age
+  in days (from `time query gametime` ÷ 24000), version (`SERVER_VERSION` env —
+  rcon `version` is async and returns "Checking version…", so it's unusable),
+  world size on disk (the `/world` read-only mount).
+- **World totals** — playtime, blocks mined, diamonds, deaths, distance summed
+  across every player's stats file.
+
+### Slash commands
+All commands are Discord slash commands (guild-scoped, synced on startup):
+`/invite`, `/who`, `/leaderboard`, `/serverstats`, and `/rcon <command>` (raw
+console, Manage Server only — e.g. `/rcon time set day`). The bot must be invited
+with the `applications.commands` scope. No `message_content` intent is used.
+
+Deploy (mounts + env changed, so recreate not just restart):
+```shell
+scp -i ~/.ssh/mc-oci minecraft-bot.py compose.yml ubuntu@159.13.57.100:/tmp/
+ssh -i ~/.ssh/mc-oci ubuntu@159.13.57.100 '
+  sudo mkdir -p /opt/minecraft/data/leaderboard &&
+  sudo install -m644 /tmp/minecraft-bot.py /opt/minecraft/minecraft-bot.py &&
+  sudo install -m644 /tmp/compose.yml /opt/minecraft/compose.yml'
+# add LEADERBOARD_CHANNEL_ID / SERVER_STATS_CHANNEL_ID / SERVER_VERSION to
+# /opt/minecraft/minecraft-bot.env, then:
+ssh -i ~/.ssh/mc-oci ubuntu@159.13.57.100 \
+  'sudo docker compose -f /opt/minecraft/compose.yml up -d mc-discord-bot'
+```
+
+### Resource notes
+- The dashboard's host RAM shows ~13 GB used mostly because the Minecraft JVM
+  commits its whole heap at boot: `-Xms12G -Xmx12G` plus the Aikar flag
+  `-XX:+AlwaysPreTouch` write every heap page up front, so RSS sits near 12.8 GB
+  regardless of load. Live heap is far smaller (~2 GB with a few players). This is
+  expected, not a leak. 12 GB is oversized for 4-10 players but left as-is since the
+  box is single-purpose; `MEMORY: "6G"` in `compose.yml` would roughly halve it.
+- To read live heap, TPS, tick times, CPU, or disk, use spark. Its report is only
+  sent to a Player or the server console, never the rcon caller (rcon `spark health`
+  returns just "Generating server health report…"). Send it through the console pipe
+  (UID 1000 required) and read stdout:
+  ```shell
+  sudo docker exec -u 1000 minecraft mc-send-to-console spark health
+  sudo docker logs --since 10s minecraft        # the report prints here
+  ```
+- The runtime is a trimmed JRE (`itzg/...:java25`): no `jcmd`/`jstat`/`jmap`/
+  `jattach`/`javac` and no `jdk.attach` module, so live-JVM introspection from the
+  host isn't possible. spark is the way in.
 
 ## Conventions
 

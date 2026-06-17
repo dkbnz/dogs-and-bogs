@@ -44,6 +44,10 @@ services:
     volumes:
       - /opt/minecraft/minecraft-bot.py:/app/bot.py:ro
       - /opt/minecraft/data/logs:/logs:ro
-    command: sh -c "pip install --no-cache-dir discord.py mcrcon && python -u /app/bot.py"
+      - /opt/minecraft/data/world/players/stats:/stats:ro  # per-player stats for leaderboards (Paper path)
+      - /opt/minecraft/data/world:/world:ro                # whole world, for on-disk size in the dashboard
+      - /opt/minecraft/data/usercache.json:/usercache.json:ro  # uuid -> name
+      - /opt/minecraft/data/leaderboard:/leaderboard       # snapshot + dashboard state (writable)
+    command: sh -c "pip install --no-cache-dir discord.py mcrcon tzdata && python -u /app/bot.py"
     depends_on:
       - minecraft
