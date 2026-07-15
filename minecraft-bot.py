@@ -1,50 +1,57 @@
-"""Discord bot for the Minecraft server (CT 102).
+"""Discord bot for the Dogs and Bogs Minecraft servers.
+
+Multi-server: every server is an entry in SERVERS_FILE (bot-servers.json on the
+host, mounted at /servers.json). Each entry names its rcon port, log file,
+events channel, and optional stats/world/gc-log paths. Adding a server = add an
+entry + the mounts in compose.yml, recreate the bot.
 
 Slash commands (restricted to ALLOWED_CHANNEL_ID if set):
-  /invite <username>   add a player to the whitelist (whitelist add via rcon)
-  /who                 list whitelisted players
-  /leaderboard         post the rolling leaderboards now
-  /rcon <command>      forward a raw command to the server console via rcon
-                       (requires the Manage Server permission on Discord)
+  /invite <username>   whitelist a player on every server (leading "." allowed
+                       for Bedrock/Floodgate names)
 Commands are guild-scoped and synced on startup. The bot must be invited with
 the applications.commands scope for them to appear.
 
-Access log: tails the server log and posts events to LOG_CHANNEL_ID (defaults to
-ALLOWED_CHANNEL_ID). Log file mounted read-only at /logs/latest.log.
-Events: join/leave, denied (not whitelisted), deaths, advancements,
-server start/stop, watchdog stalls.
+Per server: tails the log and posts joins/leaves/denials/deaths/advancements/
+start/stop to that server's events channel.
 
-Config via env: DISCORD_TOKEN, RCON_HOST, RCON_PORT, RCON_PASSWORD,
-ALLOWED_CHANNEL_ID, LOG_CHANNEL_ID (optional), LOG_FILE (default /logs/latest.log).
+Automatic messages (each a single message edited in place, ids persisted under
+/leaderboard/):
+  SERVER_STATS_CHANNEL_ID   dashboard: host metrics + a section per server
+  HOW_TO_JOIN_CHANNEL_ID    join instructions built from SERVERS_FILE
+  LEADERBOARD_CHANNEL_ID    daily rolling leaderboards (servers with
+                            "leaderboard": true; posted, not edited)
+
+rcon passwords come from env: RCON_PASSWORD_<KEY> (e.g. RCON_PASSWORD_MODS),
+falling back to RCON_PASSWORD (the survival password).
 """
 import os
 import re
+import sys
 import glob
 import json
 import time
+import socket
+import struct
 import asyncio
 from datetime import datetime, date, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 import discord
 from discord import app_commands
 from discord.ext import tasks
-from mcrcon import MCRcon
 
 TOKEN = os.environ["DISCORD_TOKEN"]
-RCON_HOST = os.environ.get("RCON_HOST", "127.0.0.1")
-RCON_PORT = int(os.environ.get("RCON_PORT", "25575"))
-RCON_PASS = os.environ["RCON_PASSWORD"]
+SERVERS_FILE = os.environ.get("SERVERS_FILE", "/servers.json")
 ALLOWED_CHANNEL = os.environ.get("ALLOWED_CHANNEL_ID", "").strip()
-LOG_CHANNEL = os.environ.get("LOG_CHANNEL_ID", "").strip() or ALLOWED_CHANNEL
-LOG_FILE = os.environ.get("LOG_FILE", "/logs/latest.log")
 
-# Leaderboards: post once a day to its own channel. Empty = feature off.
 LEADERBOARD_CHANNEL = os.environ.get("LEADERBOARD_CHANNEL_ID", "").strip()
-STATS_DIR = os.environ.get("STATS_DIR", "/stats")              # world/stats/*.json
-USERCACHE = os.environ.get("USERCACHE", "/usercache.json")     # uuid -> name
-SNAP_FILE = os.environ.get("SNAP_FILE", "/leaderboard/snapshots.json")
+SERVER_STATS_CHANNEL = os.environ.get("SERVER_STATS_CHANNEL_ID", "").strip()
+HOW_TO_JOIN_CHANNEL = os.environ.get("HOW_TO_JOIN_CHANNEL_ID", "").strip()
+
 SERVER_NAME = os.environ.get("SERVER_NAME", "Dogs and Bogs")
 POST_HOUR = int(os.environ.get("LEADERBOARD_HOUR", "12"))      # NZ local hour
+STATS_REFRESH_MIN = int(os.environ.get("STATS_REFRESH_MIN", "5"))
+STATE_DIR = os.environ.get("STATE_DIR", "/leaderboard")
+
 NZ = ZoneInfo("Pacific/Auckland")
 KEEP_DAYS = 31
 WINDOWS = (("24h", 1), ("7d", 7), ("30d", 30))
@@ -58,18 +65,99 @@ METRICS = (
     ("distance",  "\U0001F97E",   "Distance",        "km"),
 )
 
-# Server-stats dashboard: a single message edited in place. Empty = feature off.
-SERVER_STATS_CHANNEL = os.environ.get("SERVER_STATS_CHANNEL_ID", "").strip()
-WORLD_DIR = os.environ.get("WORLD_DIR", "/world")              # mounted world dir
-STATS_MSG_FILE = os.environ.get("STATS_MSG_FILE", "/leaderboard/serverstats-msg.json")
-STATS_REFRESH_MIN = int(os.environ.get("STATS_REFRESH_MIN", "5"))
-SERVER_VERSION = os.environ.get("SERVER_VERSION", "").strip()  # rcon 'version' is async/unusable
+
+# --- rcon client -------------------------------------------------------------
+# Minimal Source-RCON implementation. The mcrcon package times out via
+# SIGALRM, and a stray alarm firing inside the asyncio event loop kills the
+# whole process; plain socket timeouts don't have that failure mode.
+
+RCON_TIMEOUT = 5.0
+_AUTH, _AUTH_RESP, _CMD, _RESP = 3, 2, 2, 0
+
+
+def _rcon_send(sock, pkt_id, pkt_type, body):
+    payload = struct.pack("<ii", pkt_id, pkt_type) + body.encode("utf-8") + b"\x00\x00"
+    sock.sendall(struct.pack("<i", len(payload)) + payload)
+
+
+def _rcon_recv(sock):
+    def read(n):
+        buf = b""
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("rcon connection closed")
+            buf += chunk
+        return buf
+    (length,) = struct.unpack("<i", read(4))
+    payload = read(length)
+    pkt_id, _pkt_type = struct.unpack("<ii", payload[:8])
+    return pkt_id, payload[8:-2].decode("utf-8", errors="replace")
+
+
+def rcon_exec(host, port, password, cmds, timeout=RCON_TIMEOUT):
+    """Auth then run cmds over one connection; returns list of responses."""
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        _rcon_send(sock, 1, _AUTH, password)
+        pkt_id, _body = _rcon_recv(sock)
+        if pkt_id == -1:
+            raise PermissionError("rcon auth failed")
+        out = []
+        for i, cmd in enumerate(cmds, start=2):
+            _rcon_send(sock, i, _CMD, cmd)
+            _pkt_id, body = _rcon_recv(sock)
+            out.append(body)
+        return out
+
+
+class Server:
+    """One Minecraft server from SERVERS_FILE."""
+
+    def __init__(self, cfg):
+        self.key = cfg["key"]
+        self.name = cfg.get("name", self.key)
+        self.emoji = cfg.get("emoji", "🌍")
+        self.address = cfg.get("address", "")
+        self.version = cfg.get("version", "")
+        self.rcon_host = cfg.get("rcon_host", "127.0.0.1")
+        self.rcon_port = int(cfg.get("rcon_port", 25575))
+        self.rcon_pass = (os.environ.get(f"RCON_PASSWORD_{self.key.upper()}")
+                          or os.environ["RCON_PASSWORD"])
+        self.log_file = cfg.get("log_file", "")
+        self.stats_dir = cfg.get("stats_dir", "")
+        self.usercache = cfg.get("usercache", "")
+        self.world_dir = cfg.get("world_dir", "")
+        self.gc_log = cfg.get("gc_log", "")
+        self.events_channel = cfg.get("events_channel_id", "").strip()
+        self.leaderboard = bool(cfg.get("leaderboard")) and bool(self.stats_dir)
+        self.join_info = cfg.get("join_info", [])
+
+    def rcon(self, cmd: str) -> str:
+        return rcon_exec(self.rcon_host, self.rcon_port, self.rcon_pass, [cmd])[0]
+
+    def rcon_many(self, cmds):
+        """Run several rcon commands over one connection. Raises if unreachable."""
+        return rcon_exec(self.rcon_host, self.rcon_port, self.rcon_pass, cmds)
+
+    def snap_file(self):
+        # survival keeps the pre-multi-server filename so history carries over
+        if self.key == "survival":
+            return os.path.join(STATE_DIR, "snapshots.json")
+        return os.path.join(STATE_DIR, f"snapshots-{self.key}.json")
+
+
+with open(SERVERS_FILE) as _f:
+    _CFG = json.load(_f)
+SERVERS = [Server(c) for c in _CFG["servers"]]
+MAP_URL = _CFG.get("map_url", "")
 
 NAME = r"[A-Za-z0-9_]{3,16}"
-NAME_RE = re.compile(rf"^{NAME}$")
-JOIN_RE = re.compile(rf"\]: ({NAME}) joined the game")
-LEFT_RE = re.compile(rf"\]: ({NAME}) left the game")
-DENY_RE = re.compile(rf"name=({NAME}).*?not white-?listed", re.IGNORECASE)
+# Leading "." is the Floodgate prefix for Bedrock players.
+INVITE_RE = re.compile(rf"^\.?{NAME}$")
+JOIN_RE = re.compile(rf"\]: (\.?{NAME}) joined the game")
+LEFT_RE = re.compile(rf"\]: (\.?{NAME}) left the game")
+DENY_RE = re.compile(rf"name=(\.?{NAME}).*?not white-?listed", re.IGNORECASE)
 
 # Significant events tailed from the server log. Death lines are a bare player
 # name (no <chat> brackets) followed by a vanilla death phrase.
@@ -80,28 +168,21 @@ DEATH_PHRASES = (
     "suffocated|starved to death|withered away|froze to death|was squashed|was poked|"
     "was impaled|experienced kinetic energy|went off with a bang|was skewered|died"
 )
-DEATH_RE = re.compile(rf"\]: ({NAME}) ({DEATH_PHRASES})")
+DEATH_RE = re.compile(rf"\]: (\.?{NAME}) ({DEATH_PHRASES})")
 ADVANCE_RE = re.compile(
-    rf"\]: ({NAME}) has (made the advancement|reached the goal|completed the challenge) (\[.+\])")
+    rf"\]: (\.?{NAME}) has (made the advancement|reached the goal|completed the challenge) (\[.+\])")
 START_RE = re.compile(r"\]: Done \([\d.]+s\)!")
 STOP_RE = re.compile(r"\]: Stopping server")
 WATCHDOG_RE = re.compile(r"Watchdog.*has not responded for (\d+) seconds")
 
 DENY_COOLDOWN = 60      # seconds; suppress repeat denials from a reconnecting client
 WATCHDOG_COOLDOWN = 300  # one stall warning per 5 min, not one per dump line
-_last_deny = {}
-_last_watchdog = 0.0
 
 # Slash commands only — no message_content intent needed (the log tail reads the
 # log file, not chat). Commands are guild-scoped at startup so they appear instantly.
 intents = discord.Intents.default()
 client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
-
-
-def rcon(cmd: str) -> str:
-    with MCRcon(RCON_HOST, RCON_PASS, port=RCON_PORT) as m:
-        return m.command(cmd)
 
 
 def strip_colour(s: str) -> str:
@@ -116,81 +197,34 @@ def _wrong_channel(inter):
     return None
 
 
-@tree.command(name="invite", description="Add a player to the whitelist")
-@app_commands.describe(username="Minecraft username (3-16 chars)")
+@tree.command(name="invite", description="Whitelist a player on every server")
+@app_commands.describe(username="Minecraft username (Bedrock players: .Gamertag)")
 async def invite_cmd(inter: discord.Interaction, username: str):
     if (m := _wrong_channel(inter)):
         await inter.response.send_message(m, ephemeral=True)
         return
-    if not NAME_RE.match(username):
+    if not INVITE_RE.match(username):
         await inter.response.send_message(
-            "Username must be 3-16 chars: letters, numbers, underscore.", ephemeral=True)
+            "Username must be 3-16 chars: letters, numbers, underscore "
+            "(Bedrock names may start with a dot).", ephemeral=True)
         return
     await inter.response.defer(thinking=True)
-    try:
-        res = rcon(f"whitelist add {username}")
-        print(f"[invite] {inter.user} -> {username}: {res!r}", flush=True)
-        await inter.followup.send(f"`{username}` — {res or 'added to the whitelist.'}")
-    except Exception as e:
-        await inter.followup.send(f"Failed to add `{username}`: {e}")
-
-
-@tree.command(name="who", description="List whitelisted players")
-async def who_cmd(inter: discord.Interaction):
-    if (m := _wrong_channel(inter)):
-        await inter.response.send_message(m, ephemeral=True)
-        return
-    await inter.response.defer()
-    try:
-        out = rcon("whitelist list")
-        await inter.followup.send(out or "(empty)")
-    except Exception as e:
-        await inter.followup.send(f"Failed: {e}")
-
-
-@tree.command(name="leaderboard", description="Post the rolling leaderboards now")
-async def leaderboard_cmd(inter: discord.Interaction):
-    if (m := _wrong_channel(inter)):
-        await inter.response.send_message(m, ephemeral=True)
-        return
-    ch = (client.get_channel(int(LEADERBOARD_CHANNEL)) if LEADERBOARD_CHANNEL
-          else None) or inter.channel
-    await inter.response.send_message(
-        f"👀 Posting the leaderboards to <#{ch.id}>…", ephemeral=True)
-    try:
-        await post_leaderboard(ch)
-    except Exception as e:
-        await inter.followup.send(f"Failed: {e}", ephemeral=True)
-
-
-@tree.command(name="rcon", description="Run a raw server console command (Manage Server only)")
-@app_commands.describe(command="Console command without slash, e.g. 'time set day'")
-async def rcon_cmd(inter: discord.Interaction, command: str):
-    if (m := _wrong_channel(inter)):
-        await inter.response.send_message(m, ephemeral=True)
-        return
-    # rcon is op-level (op, stop, whitelist remove), so require Manage Server.
-    perms = getattr(inter.user, "guild_permissions", None)
-    if not (perms and perms.manage_guild):
-        await inter.response.send_message(
-            "No. `/rcon` needs the Manage Server permission.", ephemeral=True)
-        return
-    await inter.response.defer()
-    try:
-        out = strip_colour(rcon(command)).strip() or "(no output)"
-        if len(out) > 1900:
-            out = out[:1900] + " …"
-        print(f"[rcon] {inter.user}: {command} -> {out[:120]!r}", flush=True)
-        await inter.followup.send(f"```{out}```")
-    except Exception as e:
-        await inter.followup.send(f"Failed: {e}")
+    lines = []
+    for srv in SERVERS:
+        try:
+            res = strip_colour(srv.rcon(f"whitelist add {username}")).strip()
+            lines.append(f"{srv.emoji} {srv.name}: {res or 'added.'}")
+        except Exception as e:
+            lines.append(f"{srv.emoji} {srv.name}: failed ({e})")
+    print(f"[invite] {inter.user} -> {username}", flush=True)
+    await inter.followup.send(f"`{username}`\n" + "\n".join(lines))
 
 
 @client.event
 async def on_ready():
     # Guild-scoped sync = commands appear instantly (global sync can lag ~1h).
     guild = None
-    for cid in (ALLOWED_CHANNEL, LEADERBOARD_CHANNEL):
+    for cid in (ALLOWED_CHANNEL, LEADERBOARD_CHANNEL, SERVER_STATS_CHANNEL):
         ch = client.get_channel(int(cid)) if cid else None
         if ch is not None and ch.guild is not None:
             guild = ch.guild
@@ -205,29 +239,35 @@ async def on_ready():
               f"to {guild.name if guild else 'global'}", flush=True)
     except Exception as e:
         print(f"[bot] online as {client.user}; command sync FAILED: {e}", flush=True)
+    if HOW_TO_JOIN_CHANNEL:
+        try:
+            await refresh_how_to_join()
+        except Exception as e:
+            print(f"[join] refresh failed: {e}", flush=True)
 
 
-async def tail_access_log():
-    """Poll the server log and post joins/leaves/denials + significant events."""
-    global _last_watchdog
+async def tail_access_log(srv: Server):
+    """Poll one server's log and post its events to its channel."""
     await client.wait_until_ready()
-    if not LOG_CHANNEL:
+    if not (srv.events_channel and srv.log_file):
         return
-    channel = client.get_channel(int(LOG_CHANNEL))
+    channel = client.get_channel(int(srv.events_channel))
     if channel is None:
-        print(f"[log] channel {LOG_CHANNEL} not found", flush=True)
+        print(f"[log:{srv.key}] channel {srv.events_channel} not found", flush=True)
         return
 
+    last_deny = {}
+    last_watchdog = 0.0
     pos = None      # byte offset; None until first stat (start at end, skip history)
     inode = None
     while not client.is_closed():
         try:
-            st = os.stat(LOG_FILE)
+            st = os.stat(srv.log_file)
             if pos is None:
                 pos, inode = st.st_size, st.st_ino
             elif st.st_ino != inode or st.st_size < pos:   # rotated or truncated
                 pos, inode = 0, st.st_ino
-            with open(LOG_FILE, "r", errors="replace") as f:
+            with open(srv.log_file, "r", errors="replace") as f:
                 f.seek(pos)
                 lines = f.readlines()
                 pos = f.tell()
@@ -246,8 +286,8 @@ async def tail_access_log():
                 if m:
                     name = m.group(1)
                     now = time.monotonic()
-                    if now - _last_deny.get(name, 0) > DENY_COOLDOWN:
-                        _last_deny[name] = now
+                    if now - last_deny.get(name, 0) > DENY_COOLDOWN:
+                        last_deny[name] = now
                         await channel.send(
                             f"⛔ **{name}** tried to join but isn't whitelisted. "
                             f"Use `/invite {name}` to let them in.")
@@ -271,14 +311,14 @@ async def tail_access_log():
                 m = WATCHDOG_RE.search(line)
                 if m:
                     now = time.monotonic()
-                    if now - _last_watchdog > WATCHDOG_COOLDOWN:
-                        _last_watchdog = now
+                    if now - last_watchdog > WATCHDOG_COOLDOWN:
+                        last_watchdog = now
                         await channel.send(
                             f"⚠️ Server stalled (no tick for {m.group(1)}s){ts}")
         except FileNotFoundError:
             pass
         except Exception as e:
-            print(f"[log] tail error: {e}", flush=True)
+            print(f"[log:{srv.key}] tail error: {e}", flush=True)
         await asyncio.sleep(3)
 
 
@@ -286,12 +326,12 @@ async def tail_access_log():
 # Vanilla stats/*.json are lifetime cumulative counters with no timestamps. To
 # get rolling 24h/7d/30d windows we snapshot everyone's totals once a day (at
 # post time) and diff against the snapshot from N days ago. Snapshots persist
-# in SNAP_FILE; we keep ~31 days and prune the rest.
+# per server under STATE_DIR; we keep ~31 days and prune the rest.
 
-def _load_names():
-    """uuid -> current name, from Paper's usercache.json."""
+def _load_names(srv: Server):
+    """uuid -> current name, from the server's usercache.json."""
     try:
-        with open(USERCACHE) as f:
+        with open(srv.usercache) as f:
             return {e["uuid"]: e["name"] for e in json.load(f)}
     except Exception:
         return {}
@@ -320,33 +360,33 @@ def _metrics_from(stats):
     }
 
 
-def _current_totals():
+def _current_totals(srv: Server):
     """uuid -> metrics, read live from every stats file."""
     out = {}
-    for path in glob.glob(os.path.join(STATS_DIR, "*.json")):
+    for path in glob.glob(os.path.join(srv.stats_dir, "*.json")):
         uuid = os.path.splitext(os.path.basename(path))[0]
         try:
             with open(path) as f:
                 out[uuid] = _metrics_from(json.load(f))
         except Exception as e:
-            print(f"[lb] read {path}: {e}", flush=True)
+            print(f"[lb:{srv.key}] read {path}: {e}", flush=True)
     return out
 
 
-def _load_snaps():
+def _load_snaps(snap_file):
     try:
-        with open(SNAP_FILE) as f:
+        with open(snap_file) as f:
             return json.load(f)
     except Exception:
         return []
 
 
-def _save_snaps(snaps):
-    os.makedirs(os.path.dirname(SNAP_FILE), exist_ok=True)
-    tmp = SNAP_FILE + ".tmp"
+def _save_snaps(snap_file, snaps):
+    os.makedirs(os.path.dirname(snap_file), exist_ok=True)
+    tmp = snap_file + ".tmp"
     with open(tmp, "w") as f:
         json.dump(snaps, f)
-    os.replace(tmp, SNAP_FILE)
+    os.replace(tmp, snap_file)
 
 
 def _baseline(snaps, today, days):
@@ -388,15 +428,15 @@ def _rank_line(label, current, base, key, unit, names):
     return f"`{label:>4}` {top}"
 
 
-def build_leaderboard_embed():
-    names = _load_names()
-    current = _current_totals()
-    snaps = _load_snaps()
+def build_leaderboard_embed(srv: Server):
+    names = _load_names(srv)
+    current = _current_totals(srv)
+    snaps = _load_snaps(srv.snap_file())
     today = datetime.now(NZ).date()
     bases = {lbl: _baseline(snaps, today, days) for lbl, days in WINDOWS}
 
     e = discord.Embed(
-        title=f"🏆 {SERVER_NAME} — Leaderboards",
+        title=f"🏆 {srv.emoji} {srv.name} — Leaderboards",
         description=datetime.now(NZ).strftime("%a %d %b %Y"),
         colour=0x57F287)
     for key, emoji, label, unit in METRICS:
@@ -412,14 +452,14 @@ def build_leaderboard_embed():
     return e, current, snaps, today
 
 
-async def post_leaderboard(channel):
-    embed, current, snaps, today = build_leaderboard_embed()
+async def post_leaderboard(channel, srv: Server):
+    embed, current, snaps, today = build_leaderboard_embed(srv)
     await channel.send(embed=embed)
     # Record today's totals (replace if re-run same day), then prune old.
     snaps = [s for s in snaps if s["date"] != today.isoformat()]
     snaps.append({"date": today.isoformat(), "players": current})
     cutoff = (today - timedelta(days=KEEP_DAYS)).isoformat()
-    _save_snaps([s for s in snaps if s["date"] >= cutoff])
+    _save_snaps(srv.snap_file(), [s for s in snaps if s["date"] >= cutoff])
 
 
 @tasks.loop(time=dtime(hour=POST_HOUR, tzinfo=NZ))
@@ -430,11 +470,14 @@ async def daily_leaderboard():
     if channel is None:
         print(f"[lb] channel {LEADERBOARD_CHANNEL} not found", flush=True)
         return
-    try:
-        await post_leaderboard(channel)
-        print(f"[lb] posted for {datetime.now(NZ).date()}", flush=True)
-    except Exception as e:
-        print(f"[lb] post failed: {e}", flush=True)
+    for srv in SERVERS:
+        if not srv.leaderboard:
+            continue
+        try:
+            await post_leaderboard(channel, srv)
+            print(f"[lb:{srv.key}] posted for {datetime.now(NZ).date()}", flush=True)
+        except Exception as e:
+            print(f"[lb:{srv.key}] post failed: {e}", flush=True)
 
 
 @daily_leaderboard.before_loop
@@ -443,15 +486,40 @@ async def _before_leaderboard():
 
 
 # --- Server-stats dashboard -------------------------------------------------
-# A single message in SERVER_STATS_CHANNEL, edited in place every few minutes,
-# showing host hardware + Minecraft world stats. Host metrics come from /proc
+# A single message in SERVER_STATS_CHANNEL, edited in place every few minutes:
+# host hardware + one section per server. Host metrics come from /proc
 # (loadavg/stat/meminfo/uptime are host-global even inside Docker) and statvfs
-# on a bind-mounted path. World stats come from rcon and the stats files.
+# on a bind-mounted path. Server sections come from rcon and the mounted paths.
 
-def rcon_many(cmds):
-    """Run several rcon commands over one connection. Raises if unreachable."""
-    with MCRcon(RCON_HOST, RCON_PASS, port=RCON_PORT) as m:
-        return [m.command(c) for c in cmds]
+# A G1 pause line ends with "<before>-><after>(<total>)", e.g. "8192M->2048M(12288M)".
+# The middle figure is the live heap after that collection.
+GC_HEAP_RE = re.compile(
+    r"(\d+(?:\.\d+)?)([BKMGT])->(\d+(?:\.\d+)?)([BKMGT])\((\d+(?:\.\d+)?)([BKMGT])\)")
+_UNIT = {"B": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+
+
+def _read_gc_heap(gc_log):
+    """Live (post-GC) heap from the most recent GC pause in the log.
+    Returns (used_bytes, total_bytes) or None."""
+    if not gc_log:
+        return None
+    try:
+        size = os.path.getsize(gc_log)
+        with open(gc_log, "r", errors="replace") as f:
+            f.seek(max(0, size - 8192))    # tail; the latest pause is at the end
+            lines = f.readlines()
+    except Exception:
+        return None
+    last = None
+    for line in lines:
+        m = GC_HEAP_RE.search(line)
+        if m:
+            last = m
+    if not last:
+        return None
+    used = float(last.group(3)) * _UNIT[last.group(4)]
+    total = float(last.group(5)) * _UNIT[last.group(6)]
+    return used, total
 
 
 def _gb(b):
@@ -529,10 +597,60 @@ GAMETIME_RE = re.compile(r"game time is (\d+)", re.I)
 TICKS_PER_DAY = 24000
 
 
-def _world_aggregate():
+def _server_field(srv: Server):
+    """Build one server's dashboard lines. Returns (lines, up)."""
+    online = "?"
+    players_line = ""
+    tps_line = None
+    day = None
+    up = True
+    try:
+        listing, gametime = srv.rcon_many(["list", "time query gametime"])
+        lm = LIST_RE.search(strip_colour(listing))
+        if lm:
+            online = f"{lm.group(1)}/{lm.group(2)}"
+            players_line = lm.group(3).strip()
+        gm = GAMETIME_RE.search(strip_colour(gametime))
+        if gm:
+            day = int(gm.group(1)) // TICKS_PER_DAY
+        # Paper-only command; Fabric answers "Unknown command" and we skip the line.
+        try:
+            tm = TPS_RE.search(strip_colour(srv.rcon("tps")))
+            if tm:
+                tps_line = f"{tm.group(1)} / {tm.group(2)} / {tm.group(3)}"
+        except Exception:
+            pass
+    except Exception:
+        up = False
+
+    lines = [f"Status `{'online' if up else 'OFFLINE'}`"]
+    if up:
+        lines.append(f"Players `{online}`" + (f" — {players_line}" if players_line else ""))
+        if tps_line:
+            lines.append(f"TPS `{tps_line}` (1m/5m/15m)")
+        heap = _read_gc_heap(srv.gc_log)
+        if heap:
+            used, total = heap
+            pct = used / total * 100 if total else 0
+            lines.append(f"JVM heap `{_gb(used)} / {_gb(total)} GB` ({pct:.0f}% live)")
+        if day is not None:
+            lines.append(f"World age `{day:,} days`")
+    if srv.version:
+        lines.append(f"Version `{srv.version}`")
+    if srv.world_dir:
+        try:
+            lines.append(f"World size `{_gb(_dir_size(srv.world_dir))} GB`")
+        except Exception:
+            pass
+    if srv.address:
+        lines.append(f"Join `{srv.address}`")
+    return lines, up
+
+
+def _world_aggregate(srv: Server):
     """Sum every player's stats into server-wide totals."""
     tot = {"play_time": 0, "mined": 0, "diamonds": 0, "deaths": 0, "distance": 0}
-    players = _current_totals()
+    players = _current_totals(srv)
     for m in players.values():
         for k in tot:
             tot[k] += m.get(k, 0)
@@ -540,44 +658,23 @@ def _world_aggregate():
 
 
 async def build_server_stats_embed():
-    # Host
     load = _read_loadavg()
     cpu = await _cpu_percent()
     mem_used, mem_total = _read_mem()
-    disk_used, disk_total = _disk(STATS_MSG_FILE.rsplit("/", 1)[0] or "/leaderboard")
+    disk_used, disk_total = _disk(STATE_DIR)
     cores = os.cpu_count() or 1
 
-    # Minecraft via rcon
-    online = "?"
-    players_line = ""
-    tps_line = "—"
-    day = None
-    up = True
-    try:
-        listing, tps, gametime = rcon_many(["list", "tps", "time query gametime"])
-        lm = LIST_RE.search(strip_colour(listing))
-        if lm:
-            online = f"{lm.group(1)}/{lm.group(2)}"
-            players_line = lm.group(3).strip()
-        tm = TPS_RE.search(strip_colour(tps))
-        if tm:
-            tps_line = f"{tm.group(1)} / {tm.group(2)} / {tm.group(3)}"
-        gm = GAMETIME_RE.search(strip_colour(gametime))
-        if gm:
-            day = int(gm.group(1)) // TICKS_PER_DAY
-    except Exception:
-        up = False
-
-    totals, tracked = _world_aggregate()
-    try:
-        world_size = _dir_size(WORLD_DIR)
-    except Exception:
-        world_size = None
+    fields = []       # (name, lines)
+    all_up = True
+    for srv in SERVERS:
+        lines, up = _server_field(srv)
+        all_up = all_up and up
+        fields.append((f"{srv.emoji} {srv.name}", lines))
 
     e = discord.Embed(
         title=f"📊 {SERVER_NAME} — Server stats",
         description=f"As at <t:{int(time.time())}:f>",   # renders in each viewer's local tz
-        colour=0x57F287 if up else 0xED4245)
+        colour=0x57F287 if all_up else 0xED4245)
     e.add_field(name="🖥️ Host", value="\n".join([
         f"Uptime `{_dur(_read_uptime())}`",
         f"CPU `{cpu:.0f}%`",
@@ -585,54 +682,48 @@ async def build_server_stats_embed():
         f"RAM `{_gb(mem_used)} / {_gb(mem_total)} GB`  ({mem_used/mem_total*100:.0f}%)",
         f"Disk `{_gb(disk_used)} / {_gb(disk_total)} GB`  ({disk_used/disk_total*100:.0f}%)",
     ]), inline=False)
+    for name, lines in fields:
+        e.add_field(name=name, value="\n".join(lines), inline=False)
 
-    srv = [f"Status `{'online' if up else 'OFFLINE'}`"]
-    if up:
-        srv.append(f"Players `{online}`" + (f" — {players_line}" if players_line else ""))
-        srv.append(f"TPS `{tps_line}` (1m/5m/15m)")
-        if day is not None:
-            srv.append(f"World age `{day:,} days`")
-    if SERVER_VERSION:
-        srv.append(f"Version `{SERVER_VERSION}`")
-    if world_size is not None:
-        srv.append(f"World size `{_gb(world_size)} GB`")
-    e.add_field(name="🌍 Server", value="\n".join(srv), inline=False)
-
-    e.add_field(name="🌐 World totals (all players)", value="\n".join([
-        f"⏱️ Playtime `{totals['play_time']/20/3600:.0f}h`",
-        f"⛏️ Blocks mined `{totals['mined']:,}`",
-        f"💎 Diamonds `{totals['diamonds']:,}`",
-        f"💀 Deaths `{totals['deaths']:,}`",
-        f"🥾 Distance `{totals['distance']/100000:,.0f} km`",
-        f"👥 Players tracked `{tracked}`",
-    ]), inline=False)
+    for srv in SERVERS:
+        if not srv.leaderboard:
+            continue
+        totals, tracked = _world_aggregate(srv)
+        e.add_field(name=f"🌐 World totals ({srv.name.lower()}, all players)",
+                    value="\n".join([
+                        f"⏱️ Playtime `{totals['play_time']/20/3600:.0f}h`",
+                        f"⛏️ Blocks mined `{totals['mined']:,}`",
+                        f"💎 Diamonds `{totals['diamonds']:,}`",
+                        f"💀 Deaths `{totals['deaths']:,}`",
+                        f"🥾 Distance `{totals['distance']/100000:,.0f} km`",
+                        f"👥 Players tracked `{tracked}`",
+                    ]), inline=False)
 
     e.set_footer(text=f"Refreshes every {STATS_REFRESH_MIN} min")
     return e
 
 
-def _load_stats_msg_id():
+def _load_msg_id(path):
     try:
-        with open(STATS_MSG_FILE) as f:
+        with open(path) as f:
             return json.load(f).get("id")
     except Exception:
         return None
 
 
-def _save_stats_msg_id(mid):
-    os.makedirs(os.path.dirname(STATS_MSG_FILE), exist_ok=True)
-    with open(STATS_MSG_FILE, "w") as f:
+def _save_msg_id(path, mid):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
         json.dump({"id": mid}, f)
 
 
-async def refresh_server_stats():
-    """Edit the dashboard message in place, or send it if it doesn't exist."""
-    channel = client.get_channel(int(SERVER_STATS_CHANNEL))
+async def _upsert_message(channel_id, msg_file, embed):
+    """Edit the tracked message in place, or send a fresh one if it's gone."""
+    channel = client.get_channel(int(channel_id))
     if channel is None:
-        print(f"[stats] channel {SERVER_STATS_CHANNEL} not found", flush=True)
+        print(f"[msg] channel {channel_id} not found", flush=True)
         return
-    embed = await build_server_stats_embed()
-    mid = _load_stats_msg_id()
+    mid = _load_msg_id(msg_file)
     if mid:
         try:
             msg = await channel.fetch_message(mid)
@@ -641,7 +732,16 @@ async def refresh_server_stats():
         except Exception:
             pass   # message gone; fall through and post a fresh one
     sent = await channel.send(embed=embed)
-    _save_stats_msg_id(sent.id)
+    _save_msg_id(msg_file, sent.id)
+
+
+STATS_MSG_FILE = os.path.join(STATE_DIR, "serverstats-msg.json")
+JOIN_MSG_FILE = os.path.join(STATE_DIR, "howtojoin-msg.json")
+
+
+async def refresh_server_stats():
+    embed = await build_server_stats_embed()
+    await _upsert_message(SERVER_STATS_CHANNEL, STATS_MSG_FILE, embed)
 
 
 @tasks.loop(minutes=STATS_REFRESH_MIN)
@@ -659,26 +759,33 @@ async def _before_server_stats():
     await client.wait_until_ready()
 
 
-@tree.command(name="serverstats", description="Refresh the server-stats dashboard now")
-async def serverstats_cmd(inter: discord.Interaction):
-    if (m := _wrong_channel(inter)):
-        await inter.response.send_message(m, ephemeral=True)
-        return
-    if not SERVER_STATS_CHANNEL:
-        await inter.response.send_message(
-            "Server-stats channel isn't configured.", ephemeral=True)
-        return
-    await inter.response.send_message(
-        f"👀 Refreshing <#{SERVER_STATS_CHANNEL}>…", ephemeral=True)
-    try:
-        await refresh_server_stats()
-    except Exception as e:
-        await inter.followup.send(f"Failed: {e}", ephemeral=True)
+# --- How-to-join ------------------------------------------------------------
+# One message built from SERVERS_FILE, refreshed on startup so it tracks
+# config changes (addresses, versions, mod list notes) without manual edits.
+
+async def refresh_how_to_join():
+    e = discord.Embed(
+        title=f"👋 How to join {SERVER_NAME}",
+        colour=0x5865F2)
+    for srv in SERVERS:
+        if srv.join_info:
+            e.add_field(name=f"{srv.emoji} {srv.name}",
+                        value="\n".join(f"- {line}" for line in srv.join_info),
+                        inline=False)
+    whitelist = ("All servers are whitelist-only. Anyone here can invite a "
+                 "player: run `/invite <username>`"
+                 + (f" in <#{ALLOWED_CHANNEL}>" if ALLOWED_CHANNEL else "")
+                 + " (Bedrock players: `/invite .Gamertag`).")
+    e.add_field(name="✅ Whitelist", value=whitelist, inline=False)
+    if MAP_URL:
+        e.add_field(name="🗺️ Live map", value=MAP_URL, inline=False)
+    await _upsert_message(HOW_TO_JOIN_CHANNEL, JOIN_MSG_FILE, e)
 
 
 async def main():
     async with client:
-        client.loop.create_task(tail_access_log())
+        for srv in SERVERS:
+            client.loop.create_task(tail_access_log(srv))
         if LEADERBOARD_CHANNEL:
             daily_leaderboard.start()
         if SERVER_STATS_CHANNEL:
@@ -686,4 +793,23 @@ async def main():
         await client.start(TOKEN)
 
 
-asyncio.run(main())
+async def post_leaderboard_once():
+    """One-shot: post the leaderboards now, WITHOUT saving a snapshot (so the
+    daily 12:00 baseline isn't disturbed). Pure REST, no gateway connection —
+    safe to run while the main bot is up: docker exec mc-discord-bot
+    python /app/bot.py --post-leaderboard"""
+    async with client:
+        await client.login(TOKEN)
+        channel = await client.fetch_channel(int(LEADERBOARD_CHANNEL))
+        for srv in SERVERS:
+            if not srv.leaderboard:
+                continue
+            embed, _current, _snaps, _today = build_leaderboard_embed(srv)
+            await channel.send(embed=embed)
+            print(f"[lb:{srv.key}] posted (one-shot, no snapshot)", flush=True)
+
+
+if "--post-leaderboard" in sys.argv:
+    asyncio.run(post_leaderboard_once())
+else:
+    asyncio.run(main())

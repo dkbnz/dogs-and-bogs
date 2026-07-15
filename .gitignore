@@ -1,6 +1,7 @@
 # Secrets - real values live only on the server (159.13.57.100:/opt/minecraft)
 minecraft.env
 minecraft-bot.env
+minecraft-mods.env
 
 # World + runtime data (not tracked; backed up via tar on the host)
 data/

@@ -1,0 +1,42 @@
+{
+  "map_url": "https://minecraft.dkb.nz",
+  "servers": [
+    {
+      "key": "survival",
+      "name": "Survival",
+      "emoji": "🌍",
+      "address": "minecraft.dkb.nz:25565",
+      "version": "Paper 26.2",
+      "rcon_port": 25575,
+      "log_file": "/logs/latest.log",
+      "stats_dir": "/stats",
+      "usercache": "/usercache.json",
+      "world_dir": "/world",
+      "gc_log": "/gc.log",
+      "events_channel_id": "1526882351005696110",
+      "leaderboard": true,
+      "join_info": [
+        "Java: `minecraft.dkb.nz:25565` (Minecraft 26.2)",
+        "Bedrock (phone / Windows): address `minecraft.dkb.nz`, port `19132`",
+        "Xbox / PS / Switch: use a BedrockConnect DNS server, then connect to the address above",
+        "Bedrock players join with a `.` in front of their name — invite them as `.Gamertag`"
+      ]
+    },
+    {
+      "key": "mods",
+      "name": "Creative (modded)",
+      "emoji": "🎨",
+      "address": "minecraft.dkb.nz:25567",
+      "version": "Fabric 26.2",
+      "rcon_port": 25576,
+      "log_file": "/mods-logs/latest.log",
+      "world_dir": "/mods-world",
+      "events_channel_id": "1526882397113811004",
+      "join_info": [
+        "Java only: `minecraft.dkb.nz:25567` (Fabric 26.2, creative mode)",
+        "Same terrain as survival, separate world — build and redstone freely",
+        "No mods installed yet, so a vanilla 26.2 client works. A mod list will be pinned here when that changes."
+      ]
+    }
+  ]
+}

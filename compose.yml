@@ -1,6 +1,8 @@
 # Dogs and Bogs - Minecraft (Paper) on OCI A1.Flex (4 OCPU/24GB, ap-sydney-1).
 # Direct public hosting: NSG + host iptables allow 25565/tcp (Java) and
-# 19132/udp (Geyser/Bedrock). rcon stays on loopback for the Discord bot.
+# 19132/udp (Bedrock). rcon stays on loopback for the Discord bot.
+# Bedrock cross-play runs through the mc-viaproxy service (Geyser can't run as a
+# Paper plugin on 26.2), which owns 19132/udp and forwards to the Java server.
 services:
   minecraft:
     image: itzg/minecraft-server:java25
@@ -8,7 +10,6 @@ services:
     restart: unless-stopped
     ports:
       - "25565:25565"
-      - "19132:19132/udp"
       - "127.0.0.1:25575:25575"
     env_file:
       - minecraft.env          # RCON_PASSWORD (pinned; bot relies on it)
@@ -19,8 +20,14 @@ services:
       PAPER_CHANNEL: "experimental"
       DIFFICULTY: "peaceful"
       CREATE_CONSOLE_IN_PIPE: "true"
-      MEMORY: "12G"
+      # 8G (was 12G): live heap is ~2G with a few players; freed 4G for
+      # minecraft-mods on this 24G host.
+      MEMORY: "8G"
       USE_AIKAR_FLAGS: "true"
+      # GC log -> /data/gc.log so the bot can read the live (post-GC) heap for the
+      # dashboard. Truncated on each JVM start. RSS won't show this (AlwaysPreTouch
+      # pins it near -Xmx); the GC log is the only read-only source of live heap.
+      JVM_OPTS: "-Xlog:gc:file=/data/gc.log:time"
       UID: "1000"
       GID: "1000"
       TZ: "Pacific/Auckland"
@@ -31,23 +38,104 @@ services:
     stdin_open: true
     tty: true
 
+  # Modded (Fabric) server on the survival world seed. Fresh world in
+  # /opt/minecraft/data-mods generated from the same seed as survival (SEED only
+  # applies at first world creation). Java only: 25567/tcp (open it in iptables
+  # + the OCI NSG). No ViaProxy/Bedrock, no Discord bot; rcon stays unpublished
+  # (use `docker exec minecraft-mods rcon-cli`). Drop Fabric mods into
+  # /opt/minecraft/data-mods/mods and restart.
+  minecraft-mods:
+    image: itzg/minecraft-server:java25
+    container_name: minecraft-mods
+    restart: unless-stopped
+    ports:
+      - "25567:25565"
+      - "127.0.0.1:25576:25575"   # rcon, loopback only (Discord bot)
+    env_file:
+      - minecraft-mods.env      # RCON_PASSWORD (its own, not the survival one)
+    environment:
+      EULA: "TRUE"
+      TYPE: "FABRIC"
+      VERSION: "26.2"
+      SEED: "-3365963081350068414"   # survival world seed
+      MODE: "creative"
+      DIFFICULTY: "peaceful"
+      MEMORY: "4G"
+      USE_AIKAR_FLAGS: "true"
+      UID: "1000"
+      GID: "1000"
+      TZ: "Pacific/Auckland"
+      MOTD: "Dogs and Bogs - Modded"
+      ENFORCE_WHITELIST: "TRUE"
+      WHITELIST: "Digby1234,SushiWiggles,dkb_nz,FireWoodFiend,Smittybag,BlankTree9609"
+      OPS: "dkb_nz"
+    volumes:
+      - /opt/minecraft/data-mods:/data
+    stdin_open: true
+    tty: true
+
   mc-discord-bot:
     image: python:3.12-slim
     container_name: mc-discord-bot
     restart: unless-stopped
     network_mode: host          # reach rcon on 127.0.0.1:25575
     env_file:
-      - minecraft-bot.env       # DISCORD_TOKEN, RCON_PASSWORD, ALLOWED_CHANNEL_ID
-    environment:
-      RCON_HOST: "127.0.0.1"
-      RCON_PORT: "25575"
+      - minecraft-bot.env       # DISCORD_TOKEN, RCON_PASSWORD[_MODS], channel ids
     volumes:
       - /opt/minecraft/minecraft-bot.py:/app/bot.py:ro
+      - /opt/minecraft/bot-servers.json:/servers.json:ro   # per-server config (paths below must match it)
+      # survival
       - /opt/minecraft/data/logs:/logs:ro
       - /opt/minecraft/data/world/players/stats:/stats:ro  # per-player stats for leaderboards (Paper path)
       - /opt/minecraft/data/world:/world:ro                # whole world, for on-disk size in the dashboard
       - /opt/minecraft/data/usercache.json:/usercache.json:ro  # uuid -> name
-      - /opt/minecraft/data/leaderboard:/leaderboard       # snapshot + dashboard state (writable)
-    command: sh -c "pip install --no-cache-dir discord.py mcrcon tzdata && python -u /app/bot.py"
+      - /opt/minecraft/data/gc.log:/gc.log:ro              # JVM GC log, for live heap (must pre-exist; touch it first)
+      # mods
+      - /opt/minecraft/data-mods/logs:/mods-logs:ro
+      - /opt/minecraft/data-mods/world:/mods-world:ro
+      # bot state (snapshots, tracked message ids) — writable
+      - /opt/minecraft/data/leaderboard:/leaderboard
+    command: sh -c "pip install --no-cache-dir discord.py tzdata && python -u /app/bot.py"
+    depends_on:
+      - minecraft
+
+  # TLS front for the squaremap web map: https://minecraft.dkb.nz
+  # Caddy auto-provisions/renews the Let's Encrypt cert (needs 80+443 open in
+  # iptables and the OCI NSG). Proxies to squaremap inside the minecraft
+  # container (8080 on the compose network; not published on the host).
+  caddy:
+    image: caddy:2-alpine
+    container_name: mc-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /opt/minecraft/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - /opt/minecraft/caddy/data:/data      # certs persist here
+      - /opt/minecraft/caddy/config:/config
+    depends_on:
+      - minecraft
+
+  # Bedrock/Xbox cross-play bridge. Geyser-Spigot crashes on Paper 26.2
+  # (CraftItemStack NMS break), so Geyser runs here inside ViaProxy instead:
+  #   Bedrock (19132/udp) -> Geyser -> ViaProxy Via stack (26.1->26.2) -> :25565
+  # ViaProxy 3.4.12 supports 26.2 (protocol 776) as a target. Auth is Floodgate:
+  # the Geyser addon signs join data with the same key.pem the backend Floodgate
+  # plugin holds, so Bedrock players skip Java/Mojang auth on this online-mode
+  # server. Working dir holds ViaProxy.jar, plugins/Geyser-ViaProxy.jar, the
+  # generated plugins/Geyser/config.yml (auth-type: floodgate) and its key.pem.
+  mc-viaproxy:
+    image: eclipse-temurin:21-jre
+    container_name: mc-viaproxy
+    restart: unless-stopped
+    network_mode: host          # bind 19132/udp; reach backend on 127.0.0.1:25565
+    working_dir: /opt/minecraft/viaproxy
+    volumes:
+      - /opt/minecraft/viaproxy:/opt/minecraft/viaproxy
+    command: >
+      java -Xmx1G -jar ViaProxy.jar cli
+      --target-address 127.0.0.1:25565
+      --target-version 26.2
     depends_on:
       - minecraft
