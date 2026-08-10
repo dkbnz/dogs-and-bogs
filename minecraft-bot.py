@@ -159,6 +159,14 @@ JOIN_RE = re.compile(rf"\]: (\.?{NAME}) joined the game")
 LEFT_RE = re.compile(rf"\]: (\.?{NAME}) left the game")
 DENY_RE = re.compile(rf"name=(\.?{NAME}).*?not white-?listed", re.IGNORECASE)
 
+# Players whose events are never posted (admin in and out of the server all day).
+# Server-level events (start/stop/watchdog) still post.
+MUTED_PLAYERS = {"dkb_nz"}
+
+
+def muted(name):
+    return name.lower().lstrip(".") in MUTED_PLAYERS
+
 # Significant events tailed from the server log. Death lines are a bare player
 # name (no <chat> brackets) followed by a vanilla death phrase.
 DEATH_PHRASES = (
@@ -276,15 +284,19 @@ async def tail_access_log(srv: Server):
                 ts = f" — <t:{int(time.time())}:t>"
                 m = JOIN_RE.search(line)
                 if m:
-                    await channel.send(f"🟢 **{m.group(1)}** joined{ts}")
+                    if not muted(m.group(1)):
+                        await channel.send(f"🟢 **{m.group(1)}** joined{ts}")
                     continue
                 m = LEFT_RE.search(line)
                 if m:
-                    await channel.send(f"🔴 **{m.group(1)}** left{ts}")
+                    if not muted(m.group(1)):
+                        await channel.send(f"🔴 **{m.group(1)}** left{ts}")
                     continue
                 m = DENY_RE.search(line)
                 if m:
                     name = m.group(1)
+                    if muted(name):
+                        continue
                     now = time.monotonic()
                     if now - last_deny.get(name, 0) > DENY_COOLDOWN:
                         last_deny[name] = now
@@ -294,13 +306,15 @@ async def tail_access_log(srv: Server):
                     continue
                 m = DEATH_RE.search(line)
                 if m:
-                    detail = line.split("]: ", 1)[-1].strip()
-                    await channel.send(f"💀 {detail}{ts}")
+                    if not muted(m.group(1)):
+                        detail = line.split("]: ", 1)[-1].strip()
+                        await channel.send(f"💀 {detail}{ts}")
                     continue
                 m = ADVANCE_RE.search(line)
                 if m:
-                    await channel.send(
-                        f"🏆 **{m.group(1)}** {m.group(2)} **{m.group(3)}**{ts}")
+                    if not muted(m.group(1)):
+                        await channel.send(
+                            f"🏆 **{m.group(1)}** {m.group(2)} **{m.group(3)}**{ts}")
                     continue
                 if START_RE.search(line):
                     await channel.send(f"✅ Server started{ts}")
